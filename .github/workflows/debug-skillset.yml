@@ -1,0 +1,69 @@
+name: debug-skillset
+
+on: workflow_dispatch
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  SEARCH_ENDPOINT: ${{ vars.SEARCH_ENDPOINT }}
+  AOAI_ENDPOINT: ${{ vars.AOAI_ENDPOINT }}
+  API_VERSION: 2026-05-01-preview
+  SEARCH_RESOURCE: https://search.azure.com
+
+jobs:
+  bisect:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Build variants
+        run: |
+          set -euo pipefail
+          mkdir -p t
+          ss=$(envsubst '${AOAI_ENDPOINT}' < infra/search/skillsets/kb-skillset.json)
+          base='[{"name":"chunk","source":"/document/pages/*"},{"name":"text_vector","source":"/document/pages/*/text_vector"}]'
+          # $1=skillset name, $2=追加マッピング(JSON配列)
+          mk() {
+            echo "$ss" | jq --arg n "$1" --argjson b "$base" --argjson x "$2" \
+              '.name=$n | .indexProjections.selectors[0].mappings = ($b + $x)' > "t/$1.json"
+          }
+          # --- 宛先フィールドの切り分け（ソースはチャンク本文＝成功実績のあるパス）---
+          mk dbg-f1-title-from-chunk    '[{"name":"title","source":"/document/pages/*"}]'
+          mk dbg-f2-path-from-chunk     '[{"name":"source_path","source":"/document/pages/*"}]'
+          mk dbg-f3-dept-from-chunk     '[{"name":"department","source":"/document/pages/*"}]'
+          mk dbg-f4-summary-from-chunk  '[{"name":"summary","source":"/document/pages/*"}]'
+          # --- ソースの切り分け（宛先は title に固定）---
+          mk dbg-s1-title-parent        '[{"name":"title","source":"/document/metadata_storage_name"}]'
+          mk dbg-s2-title-shaper        '[{"name":"title","source":"/document/pages/*/meta/title"}]'
+          # --- Shaperなし（スキルから除外）でも同じか ---
+          echo "$ss" | jq --argjson b "$base" \
+            '.name="dbg-n1-noshaper-parent" | .skills |= map(select(.name!="chunk-meta"))
+             | .indexProjections.selectors[0].mappings = ($b + [{"name":"title","source":"/document/metadata_storage_name"}])' \
+            > t/dbg-n1-noshaper-parent.json
+          ls t
+
+      - name: Try each variant
+        run: |
+          for f in t/*.json; do
+            n=$(jq -r .name "$f")
+            out=$(az rest --method put --url "$SEARCH_ENDPOINT/skillsets/$n?api-version=$API_VERSION" \
+                   --resource "$SEARCH_RESOURCE" --headers "Content-Type=application/json" \
+                   --body @"$f" --output none 2>&1) && echo "RESULT $n: OK" || echo "RESULT $n: FAILED  ${out:0:200}"
+          done
+
+      - name: Cleanup
+        if: ${{ always() }}
+        run: |
+          for f in t/*.json; do
+            n=$(jq -r .name "$f")
+            az rest --method delete --url "$SEARCH_ENDPOINT/skillsets/$n?api-version=$API_VERSION" \
+              --resource "$SEARCH_RESOURCE" --output none 2>/dev/null || true
+          done

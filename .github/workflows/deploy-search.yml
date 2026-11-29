@@ -1,0 +1,124 @@
+name: deploy-search
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/search/**"
+      - ".github/workflows/deploy-search.yml"
+  workflow_dispatch:
+    inputs:
+      run_indexer:
+        description: "反映後にIndexerを即時実行する"
+        type: boolean
+        default: false
+      reset_indexer:
+        description: "実行前にIndexerをリセットする（全文書を再処理）"
+        type: boolean
+        default: false
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-search
+  cancel-in-progress: false
+
+env:
+  SEARCH_ENDPOINT: ${{ vars.SEARCH_ENDPOINT }}
+  AOAI_ENDPOINT: ${{ vars.AOAI_ENDPOINT }}
+  API_VERSION: 2026-05-01-preview
+  SEARCH_RESOURCE: https://search.azure.com
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve storage resource ID
+        run: |
+          id=$(az storage account show \
+            --name "${{ vars.STORAGE_ACCOUNT }}" \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --query id -o tsv)
+          echo "STORAGE_RESOURCE_ID=$id" >> "$GITHUB_ENV"
+
+      - name: Apply definitions (datasource -> index -> skillset -> indexer)
+        run: |
+          set -euo pipefail
+          mkdir -p rendered
+
+          # 500系・429・409のときだけ再試行する
+          # （Serverlessプレビューで検証が断続的に500を返す／同時更新で409が返るため。PUTは冪等なので再送して安全）
+          put_with_retry() {
+            local url=$1 body=$2 attempt out
+            for attempt in 1 2 3 4 5 6; do
+              if out=$(az rest --method put --url "$url" --resource "$SEARCH_RESOURCE" \
+                         --headers "Content-Type=application/json" \
+                         --body @"$body" --output none 2>&1); then
+                echo "OK (attempt $attempt)"
+                return 0
+              fi
+              if echo "$out" | grep -qiE 'Internal Server Error|Service Unavailable|Bad Gateway|Gateway Timeout|Too Many Requests|Conflict'; then
+                echo "attempt $attempt: transient error, retrying in $((attempt * 10))s"
+                echo "  ${out:0:200}"
+                sleep $((attempt * 10))
+              else
+                echo "$out"
+                return 1
+              fi
+            done
+            echo "$out"
+            echo "::error::gave up after 6 attempts: $url"
+            return 1
+          }
+
+          for kind in datasources indexes skillsets indexers; do
+            for f in infra/search/$kind/*.json; do
+              [ -e "$f" ] || continue
+              name=$(basename "$f" .json)
+              # 指定した変数だけ置換する（JSON内の他の $ を壊さないため）
+              envsubst '${STORAGE_RESOURCE_ID} ${AOAI_ENDPOINT}' < "$f" > "rendered/$kind-$name.json"
+              echo "::group::PUT $kind/$name"
+              put_with_retry "$SEARCH_ENDPOINT/$kind/$name?api-version=$API_VERSION" "rendered/$kind-$name.json"
+              echo "::endgroup::"
+            done
+          done
+
+      - name: Reset indexer
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.reset_indexer }}
+        run: |
+          az rest --method post \
+            --url "$SEARCH_ENDPOINT/indexers/kb-indexer/reset?api-version=$API_VERSION" \
+            --resource "$SEARCH_RESOURCE"
+
+      - name: Run indexer
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.run_indexer }}
+        run: |
+          az rest --method post \
+            --url "$SEARCH_ENDPOINT/indexers/kb-indexer/run?api-version=$API_VERSION" \
+            --resource "$SEARCH_RESOURCE"
+
+      - name: Show indexer status and daily runtime quota
+        if: ${{ always() }}
+        run: |
+          echo "--- indexer last result ---"
+          az rest --method get \
+            --url "$SEARCH_ENDPOINT/indexers/kb-indexer/search.status?api-version=$API_VERSION" \
+            --resource "$SEARCH_RESOURCE" \
+            --query "{status:status, last:lastResult.status, processed:lastResult.itemsProcessed, failed:lastResult.itemsFailed, error:lastResult.errorMessage}" \
+            -o json || true
+          echo "--- service stats (indexersRuntime) ---"
+          az rest --method get \
+            --url "$SEARCH_ENDPOINT/servicestats?api-version=$API_VERSION" \
+            --resource "$SEARCH_RESOURCE" \
+            --query "{runtime:indexersRuntime, storageBytes:counters.storageSize.usage}" \
+            -o json || true

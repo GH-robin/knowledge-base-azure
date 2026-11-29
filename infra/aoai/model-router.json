@@ -1,0 +1,14 @@
+{
+  "sku": { "name": "GlobalStandard", "capacity": 50 },
+  "properties": {
+    "model": { "format": "OpenAI", "name": "model-router", "version": "2025-11-18" },
+    "versionUpgradeOption": "NoAutoUpgrade",
+    "routing": {
+      "mode": "cost",
+      "models": [
+        { "format": "OpenAI", "name": "gpt-5.4-mini", "version": "2026-03-17" },
+        { "format": "OpenAI", "name": "gpt-5.4", "version": "2026-03-05" }
+      ]
+    }
+  }
+}

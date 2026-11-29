@@ -1,0 +1,118 @@
+name: deploy-ui
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "ui/**"
+      - ".github/workflows/deploy-ui.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: deploy-ui
+  cancel-in-progress: false
+
+env:
+  RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+  APP: ${{ vars.UI_CONTAINER_APP }}
+  ACR: ${{ vars.ACR_NAME }}
+  IMAGE_REPO: kb-ui
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Prepare Azure CLI
+        run: |
+          az config set extension.use_dynamic_install=yes_without_prompt --only-show-errors
+          az extension add --name containerapp --upgrade --only-show-errors
+
+      - name: Resolve endpoints
+        id: ep
+        run: |
+          set -euo pipefail
+          fqdn=$(az containerapp show -n "$APP" -g "$RG" --query properties.configuration.ingress.fqdn -o tsv)
+          if [ -z "$fqdn" ]; then echo "::error::Container App の FQDN を取得できませんでした"; exit 1; fi
+          gw=$(az apim show -n "${{ vars.APIM_NAME }}" -g "$RG" --query gatewayUrl -o tsv)
+          if [ -z "$gw" ]; then echo "::error::APIM のゲートウェイ URL を取得できませんでした"; exit 1; fi
+          login_server=$(az acr show -n "$ACR" --query loginServer -o tsv)
+          if [ -z "$login_server" ]; then echo "::error::ACR のログインサーバーを取得できませんでした"; exit 1; fi
+          echo "fqdn=$fqdn" >> "$GITHUB_OUTPUT"
+          echo "apim=$gw/query/ask" >> "$GITHUB_OUTPUT"
+          echo "registry=$login_server" >> "$GITHUB_OUTPUT"
+          echo "image=$login_server/$IMAGE_REPO:${GITHUB_SHA::12}" >> "$GITHUB_OUTPUT"
+          echo "App URL:  https://$fqdn"
+          echo "APIM:     $gw/query/ask"
+
+      - name: Check secrets exist in Container App
+        run: |
+          set -euo pipefail
+          names=$(az containerapp secret list -n "$APP" -g "$RG" --query "[].name" -o tsv)
+          for s in auth-client-secret auth-cookie-secret apim-subscription-key; do
+            if ! grep -qx "$s" <<< "$names"; then echo "::error::Container App のシークレット '$s' がありません"; exit 1; fi
+          done
+          echo "secrets: OK"
+
+      - name: Build and push image
+        run: |
+          set -euo pipefail
+          az acr login -n "$ACR"
+          docker build -t "${{ steps.ep.outputs.image }}" ui
+          docker push "${{ steps.ep.outputs.image }}"
+
+      - name: Configure registry (managed identity) and ingress
+        run: |
+          set -euo pipefail
+          # ACR からの pull は Container App のシステム割り当てID（AcrPull 付与済み）
+          az containerapp registry set -n "$APP" -g "$RG" \
+            --server "${{ steps.ep.outputs.registry }}" --identity system --output none
+          az containerapp ingress update -n "$APP" -g "$RG" --target-port 8501 --output none
+
+      - name: Deploy new revision
+        run: |
+          set -euo pipefail
+          az containerapp update -n "$APP" -g "$RG" \
+            --image "${{ steps.ep.outputs.image }}" \
+            --cpu 0.5 --memory 1.0Gi \
+            --min-replicas 0 --max-replicas 1 \
+            --set-env-vars \
+              TENANT_ID="${{ vars.AZURE_TENANT_ID }}" \
+              API_APP_ID="${{ vars.API_APP_ID }}" \
+              AUTH_CLIENT_ID="${{ vars.UI_CLIENT_ID }}" \
+              AUTH_REDIRECT_URI="https://${{ steps.ep.outputs.fqdn }}/oauth2callback" \
+              APIM_ENDPOINT="${{ steps.ep.outputs.apim }}" \
+              AUTH_CLIENT_SECRET=secretref:auth-client-secret \
+              AUTH_COOKIE_SECRET=secretref:auth-cookie-secret \
+              APIM_SUBSCRIPTION_KEY=secretref:apim-subscription-key \
+            --output none
+
+      - name: Smoke test
+        run: |
+          set -uo pipefail
+          url="https://${{ steps.ep.outputs.fqdn }}"
+          # ゼロからの起動（イメージ pull + Streamlit 起動）を待つ
+          for i in $(seq 1 12); do
+            body=$(curl -s --max-time 30 "$url/_stcore/health" || true)
+            if [ "$body" = "ok" ]; then echo "health: ok (attempt $i)"; break; fi
+            echo "health: not ready (attempt $i)"; sleep 10
+          done
+          if [ "$body" != "ok" ]; then
+            echo "::error::ヘルスチェックに失敗しました。ログを確認してください"
+            az containerapp logs show -n "$APP" -g "$RG" --type console --tail 50 || true
+            exit 1
+          fi
+          az containerapp revision list -n "$APP" -g "$RG" \
+            --query "[?properties.active].{revision:name, health:properties.healthState, running:properties.runningState, image:properties.template.containers[0].image}" -o table
+          echo "### UI: $url" >> "$GITHUB_STEP_SUMMARY"

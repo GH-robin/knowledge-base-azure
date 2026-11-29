@@ -1,0 +1,52 @@
+{
+  "name": "kb-index",
+  "fields": [
+    { "name": "chunk_id", "type": "Edm.String", "key": true, "searchable": true, "analyzer": "keyword", "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "parent_id", "type": "Edm.String", "searchable": false, "filterable": true, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "chunk", "type": "Edm.String", "searchable": false, "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "chunk_ja", "type": "Edm.String", "searchable": true, "analyzer": "ja.microsoft", "filterable": false, "sortable": false, "facetable": false, "retrievable": false },
+    { "name": "chunk_en", "type": "Edm.String", "searchable": true, "analyzer": "en.microsoft", "filterable": false, "sortable": false, "facetable": false, "retrievable": false },
+    { "name": "title", "type": "Edm.String", "searchable": true, "analyzer": "ja.microsoft", "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "source_path", "type": "Edm.String", "searchable": false, "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "department", "type": "Edm.String", "searchable": false, "filterable": true, "sortable": false, "facetable": false, "retrievable": false },
+    { "name": "category", "type": "Edm.String", "searchable": false, "filterable": true, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "tags", "type": "Edm.String", "searchable": true, "analyzer": "en.microsoft", "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    { "name": "summary", "type": "Edm.String", "searchable": false, "filterable": false, "sortable": false, "facetable": false, "retrievable": true },
+    {
+      "name": "text_vector",
+      "type": "Collection(Edm.Single)",
+      "dimensions": 1536,
+      "vectorSearchProfile": "vp-sq",
+      "searchable": true,
+      "retrievable": false,
+      "stored": false
+    }
+  ],
+  "vectorSearch": {
+    "algorithms": [
+      { "name": "hnsw", "kind": "hnsw", "hnswParameters": { "metric": "cosine", "m": 4, "efConstruction": 400, "efSearch": 500 } }
+    ],
+    "compressions": [
+      {
+        "name": "sq-int8",
+        "kind": "scalarQuantization",
+        "scalarQuantizationParameters": { "quantizedDataType": "int8" },
+        "rescoringOptions": { "enableRescoring": true, "defaultOversampling": 4 }
+      }
+    ],
+    "vectorizers": [
+      {
+        "name": "aoai-vec",
+        "kind": "azureOpenAI",
+        "azureOpenAIParameters": {
+          "resourceUri": "${AOAI_ENDPOINT}",
+          "deploymentId": "text-embedding-3-small",
+          "modelName": "text-embedding-3-small"
+        }
+      }
+    ],
+    "profiles": [
+      { "name": "vp-sq", "algorithm": "hnsw", "vectorizer": "aoai-vec", "compression": "sq-int8" }
+    ]
+  }
+}

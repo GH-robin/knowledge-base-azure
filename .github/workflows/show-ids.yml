@@ -1,0 +1,9 @@
+name: show-ids
+on: workflow_dispatch
+jobs:
+  ids:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          echo "Owner ID:      ${{ github.repository_owner_id }}"
+          echo "Repository ID: ${{ github.repository_id }}"

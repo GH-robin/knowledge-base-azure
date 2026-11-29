@@ -1,0 +1,2 @@
+streamlit[auth]==1.66.1
+requests>=2.32,<3

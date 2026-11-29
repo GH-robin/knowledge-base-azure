@@ -1,0 +1,101 @@
+name: eval-export-chunks
+
+# 評価用の質問セットを作るため、インデックスのチャンクを文書ごとに書き出す（手動実行のみ）
+on:
+  workflow_dispatch:
+    inputs:
+      max_chars_per_chunk:
+        description: "1チャンクあたりの表示文字数の上限（0 = 全文）"
+        default: "0"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  SEARCH_ENDPOINT: ${{ vars.SEARCH_ENDPOINT }}
+  INDEX_NAME: kb-index
+  API_VERSION: 2026-05-01-preview
+
+jobs:
+  export:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Export chunks
+        env:
+          MAX_CHARS: ${{ inputs.max_chars_per_chunk }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          cat > body.json <<'EOF'
+          {"search": "*", "count": true, "top": 1000,
+           "select": "title,source_path,category,chunk"}
+          EOF
+          az rest --method post \
+            --url "$SEARCH_ENDPOINT/indexes/$INDEX_NAME/docs/search?api-version=$API_VERSION" \
+            --resource "https://search.azure.com" \
+            --headers "Content-Type=application/json" \
+            --body @body.json > out/raw.json
+
+          python3 - <<'PY'
+          import json, os
+          from collections import defaultdict
+          from urllib.parse import unquote
+
+          data = json.load(open("out/raw.json", encoding="utf-8"))
+          rows = data.get("value", [])
+          max_chars = int(os.environ.get("MAX_CHARS") or 0)
+
+          def dept_of(path):
+              # department はフィルタ専用（retrievable: false）で取得できないため、
+              # メタデータ生成 Functions と同じ規則でパスから推定する（フォルダ配下なら小文字のフォルダ名、直下なら general）
+              p = unquote(path or "")
+              rel = p.split("/knowledge-docs/", 1)[1] if "/knowledge-docs/" in p else ""
+              if "/" in rel:
+                  folder = rel.split("/", 1)[0].lower()
+                  if folder and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in folder):
+                      return folder + "（推定）"
+              return "general（推定）"
+
+          docs = defaultdict(list)
+          meta = {}
+          for r in rows:
+              key = r.get("source_path") or r.get("title") or "(unknown)"
+              docs[key].append(r.get("chunk") or "")
+              meta[key] = (r.get("title"), dept_of(key), r.get("category"))
+
+          def short(path):
+              p = unquote(path)
+              return p.split("/knowledge-docs/", 1)[1] if "/knowledge-docs/" in p else p
+
+          lines = [f"# インデックスの中身（{len(rows)} チャンク / {len(docs)} 文書）", ""]
+          summary = ["| 文書 | 部門 | カテゴリ | チャンク数 | 文字数 |", "|---|---|---|---|---|"]
+          for key in sorted(docs, key=short):
+              title, dept, cat = meta[key]
+              chunks = docs[key]
+              summary.append(f"| {short(key)} | {dept} | {cat} | {len(chunks)} | {sum(len(c) for c in chunks):,} |")
+              lines += [f"## {short(key)}", f"- title: {title} / department: {dept} / category: {cat}", ""]
+              # チャンクの並び順は検索結果の順（文書内の順序とは限らない）。重なり500文字あり
+              for i, c in enumerate(chunks, 1):
+                  text = c if max_chars <= 0 else c[:max_chars]
+                  lines += [f"### chunk {i}", "```", text, "```", ""]
+
+          open("out/chunks.md", "w", encoding="utf-8").write("\n".join(lines))
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as f:
+              f.write("\n".join(summary) + "\n")
+          print("\n".join(summary))
+          if data.get("@odata.count", len(rows)) > len(rows):
+              print(f"::warning::インデックスは {data['@odata.count']} 件ありますが、{len(rows)} 件だけ書き出しました")
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kb-chunks
+          path: out/chunks.md
+          retention-days: 1

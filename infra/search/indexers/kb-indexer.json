@@ -1,0 +1,24 @@
+{
+  "name": "kb-indexer",
+  "dataSourceName": "kb-datasource",
+  "targetIndexName": "kb-index",
+  "skillsetName": "kb-skillset",
+  "schedule": {
+    "interval": "PT2H"
+  },
+  "parameters": {
+    "batchSize": null,
+    "maxFailedItems": 10,
+    "maxFailedItemsPerBatch": 5,
+    "configuration": {
+      "dataToExtract": "contentAndMetadata",
+      "parsingMode": "default",
+      "imageAction": "none",
+      "indexedFileNameExtensions": ".pdf,.docx,.pptx,.xlsx,.txt,.md",
+      "failOnUnsupportedContentType": false,
+      "failOnUnprocessableDocument": false
+    }
+  },
+  "fieldMappings": [],
+  "outputFieldMappings": []
+}

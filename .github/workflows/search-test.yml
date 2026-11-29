@@ -1,0 +1,102 @@
+name: search-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      query:
+        description: "検索する質問文"
+        type: string
+        required: true
+      top:
+        description: "返す件数"
+        type: string
+        default: "3"
+      text_recall:
+        description: "ハイブリッド検索の maxTextRecallSize（既定1000、小さいほど低コスト）"
+        type: string
+        default: "500"
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  SEARCH_ENDPOINT: ${{ vars.SEARCH_ENDPOINT }}
+  API_VERSION: 2026-05-01-preview
+  INDEX: kb-index
+
+jobs:
+  search:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Get token for AI Search
+        run: |
+          token=$(az account get-access-token --resource https://search.azure.com --query accessToken -o tsv)
+          echo "::add-mask::$token"
+          echo "TOKEN=$token" >> "$GITHUB_ENV"
+
+      - name: Index statistics
+        run: |
+          curl -sS "$SEARCH_ENDPOINT/indexes/$INDEX/stats?api-version=$API_VERSION" \
+            -H "Authorization: Bearer $TOKEN" \
+          | jq '{chunks: .documentCount, storageBytes: .storageSize, vectorIndexBytes: .vectorIndexSize,
+                 vectorIndexLimitUsedPct: ((.vectorIndexSize / (300*1024*1024)) * 100 | . * 100 | round / 100)}'
+
+      - name: Run keyword / vector / hybrid searches
+        env:
+          Q: ${{ inputs.query }}
+          TOP: ${{ inputs.top }}
+          RECALL: ${{ inputs.text_recall }}
+        run: |
+          set -euo pipefail
+          sel="chunk_id,title,source_path,category"
+
+          jq -n --arg q "$Q" --argjson k "$TOP" --arg sel "$sel" \
+            '{search:$q, select:$sel, top:$k, count:true}' > keyword.json
+
+          jq -n --arg q "$Q" --argjson k "$TOP" --arg sel "$sel" \
+            '{select:$sel, top:$k,
+              vectorQueries:[{kind:"text", text:$q, fields:"text_vector", k:$k}]}' > vector.json
+
+          jq -n --arg q "$Q" --argjson k "$TOP" --arg sel "$sel" --argjson r "$RECALL" \
+            '{search:$q, select:$sel, top:$k,
+              vectorQueries:[{kind:"text", text:$q, fields:"text_vector", k:$k}],
+              hybridSearch:{maxTextRecallSize:$r}}' > hybrid.json
+
+          for mode in keyword vector hybrid; do
+            echo
+            echo "================ $mode ================"
+            curl -sS -D headers.txt -o result.json \
+              -X POST "$SEARCH_ENDPOINT/indexes/$INDEX/docs/search?api-version=$API_VERSION" \
+              -H "Authorization: Bearer $TOKEN" \
+              -H "Content-Type: application/json" \
+              --data @"$mode.json"
+
+            status=$(head -1 headers.txt | awk '{print $2}')
+            cu=$(grep -i '^x-ms-azs-compute-units-consumed:' headers.txt | awk '{print $2}' | tr -d '\r' || true)
+            echo "HTTP: $status   CU consumed: ${cu:-<header not returned>}"
+
+            if [ "$status" != "200" ]; then
+              cat result.json; echo; continue
+            fi
+
+            # チャンク本文は返さず、タイトルとスコアで比較する（本文を見たいときは下の Show chunk text を参照）
+            jq -r '.value[] | "  \(."@search.score" | tostring | .[0:8])  \(.title // "-")  [\(.category // "-")]  \(.chunk_id[0:24])…"' result.json
+          done
+
+      - name: Show top hybrid chunk text (first 300 chars)
+        env:
+          Q: ${{ inputs.query }}
+        run: |
+          jq -n --arg q "$Q" \
+            '{search:$q, select:"title,chunk", top:1,
+              vectorQueries:[{kind:"text", text:$q, fields:"text_vector", k:1}]}' > top1.json
+          curl -sS -X POST "$SEARCH_ENDPOINT/indexes/$INDEX/docs/search?api-version=$API_VERSION" \
+            -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" --data @top1.json \
+          | jq -r '.value[0] | "title: \(.title)\n---\n\(.chunk[0:300])"'

@@ -1,0 +1,47 @@
+name: deploy-models
+
+# Model Router のルーティング設定（mode / モデルサブセット）はポータルで指定できないため、REST で反映する
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/aoai/**"
+      - ".github/workflows/deploy-models.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  ARM_API_VERSION: 2025-10-01-preview
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Deploy model-router
+        run: |
+          set -euo pipefail
+          account=$(echo "${{ vars.AOAI_ENDPOINT }}" | sed -E 's#https://([^.]+)\..*#\1#')
+          url="https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${{ vars.AZURE_RESOURCE_GROUP }}/providers/Microsoft.CognitiveServices/accounts/$account/deployments/model-router-deployment?api-version=$ARM_API_VERSION"
+          az rest --method put --url "$url" --body @infra/aoai/model-router.json \
+            --query "{name:name, state:properties.provisioningState, routing:properties.routing, sku:sku}" -o json
+
+      - name: Smoke test (which model was chosen?)
+        run: |
+          token=$(az account get-access-token --resource https://cognitiveservices.azure.com --query accessToken -o tsv)
+          for q in "社内Wi-Fiにつなぐには？" "退職時の通知期間と有給休暇の扱いの関係を、条件ごとに整理して説明して"; do
+            curl -sS -X POST "${{ vars.AOAI_ENDPOINT }}/openai/deployments/model-router-deployment/chat/completions?api-version=2024-10-21" \
+              -H "Authorization: Bearer $token" -H "Content-Type: application/json" \
+              -d "$(jq -n --arg q "$q" '{messages:[{role:"user",content:$q}], max_completion_tokens:2000}')" \
+            | jq -r --arg q "$q" '"Q: \($q)\n  -> model: \(.model // "ERROR")  tokens: \(.usage.total_tokens // "-")\(if .error then "  error: \(.error.message)" else "" end)"'
+          done

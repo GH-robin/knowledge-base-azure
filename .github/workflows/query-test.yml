@@ -1,0 +1,61 @@
+name: query-test
+
+# Query Functions を直接呼んで回答を確認する（評価用と同じ経路）。
+# id-github-deploy は Easy Auth の許可クライアントに入れてあるので、APIM を通らずに呼べる。
+# 部門を自由に指定できるのはこの経路だけ（APIM 経由では JWT のクレームで決まる）。
+on:
+  workflow_dispatch:
+    inputs:
+      question:
+        description: "質問"
+        type: string
+        required: true
+      department:
+        description: "部門（例: hr / general）"
+        type: string
+        default: "general"
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  ask:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Call Query Functions directly
+        env:
+          Q: ${{ inputs.question }}
+          DEPT: ${{ inputs.department }}
+        run: |
+          set -euo pipefail
+          host=$(az rest --method get \
+            --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/${{ vars.AZURE_RESOURCE_GROUP }}/providers/Microsoft.Web/sites/${{ vars.QUERY_FUNCTION_APP }}?api-version=2024-04-01" \
+            --query "properties.defaultHostName || properties.hostNames[0]" -o tsv)
+          if [ -z "$host" ]; then echo "::error::Function App のホスト名を取得できませんでした"; exit 1; fi
+          token=$(az account get-access-token --resource "api://${{ vars.FUNC_AUTH_APP_ID }}" --query accessToken -o tsv)
+          echo "::add-mask::$token"
+
+          code=$(curl -sS -o out.json -w '%{http_code}' -X POST "https://$host/api/ask" \
+            -H "Authorization: Bearer $token" \
+            -H "Content-Type: application/json" \
+            -H "X-User-Department: $DEPT" \
+            -d "$(jq -n --arg q "$Q" '{question:$q, top:5}')")
+          echo "HTTP $code"
+          if [ "$code" != "200" ]; then cat out.json; echo; exit 1; fi
+
+          jq -r '
+            "department: \(.department)   model: \(.model)   tokens: \(.usage.total_tokens // "-")   search CU: \(.search_compute_units)   elapsed: \(.elapsed_ms)ms",
+            "",
+            "--- answer ---",
+            .answer,
+            "",
+            "--- sources ---",
+            (.sources[] | "[\(.n)] \(.title)  [\(.category // "-")]  score=\(.score|tostring|.[0:7])\n     \(.summary)")
+          ' out.json

@@ -1,0 +1,76 @@
+{
+  "name": "kb-skillset",
+  "description": "Split documents into chunks, copy document metadata onto each chunk, and embed them with text-embedding-3-small",
+  "skills": [
+    {
+      "@odata.type": "#Microsoft.Skills.Text.SplitSkill",
+      "name": "split",
+      "context": "/document",
+      "textSplitMode": "pages",
+      "maximumPageLength": 2000,
+      "pageOverlapLength": 500,
+      "inputs": [
+        { "name": "text", "source": "/document/content" }
+      ],
+      "outputs": [
+        { "name": "textItems", "targetName": "pages" }
+      ]
+    },
+    {
+      "@odata.type": "#Microsoft.Skills.Util.ShaperSkill",
+      "name": "chunk-meta",
+      "description": "Copy parent-level metadata under each chunk so index projections only reference /document/pages/*",
+      "context": "/document/pages/*",
+      "inputs": [
+        { "name": "title", "source": "/document/metadata_storage_name" },
+        { "name": "source_path", "source": "/document/metadata_storage_path" },
+        { "name": "department", "source": "/document/department" },
+        { "name": "category", "source": "/document/category" },
+        { "name": "tags", "source": "/document/tags" },
+        { "name": "summary", "source": "/document/summary" }
+      ],
+      "outputs": [
+        { "name": "output", "targetName": "meta" }
+      ]
+    },
+    {
+      "@odata.type": "#Microsoft.Skills.Text.AzureOpenAIEmbeddingSkill",
+      "name": "embed",
+      "context": "/document/pages/*",
+      "resourceUri": "${AOAI_ENDPOINT}",
+      "deploymentId": "text-embedding-3-small",
+      "modelName": "text-embedding-3-small",
+      "dimensions": 1536,
+      "inputs": [
+        { "name": "text", "source": "/document/pages/*" }
+      ],
+      "outputs": [
+        { "name": "embedding", "targetName": "text_vector" }
+      ]
+    }
+  ],
+  "indexProjections": {
+    "selectors": [
+      {
+        "targetIndexName": "kb-index",
+        "parentKeyFieldName": "parent_id",
+        "sourceContext": "/document/pages/*",
+        "mappings": [
+          { "name": "chunk", "source": "/document/pages/*" },
+          { "name": "chunk_ja", "source": "/document/pages/*" },
+          { "name": "chunk_en", "source": "/document/pages/*" },
+          { "name": "text_vector", "source": "/document/pages/*/text_vector" },
+          { "name": "title", "source": "/document/pages/*/meta/title" },
+          { "name": "source_path", "source": "/document/pages/*/meta/source_path" },
+          { "name": "department", "source": "/document/pages/*/meta/department" },
+          { "name": "category", "source": "/document/pages/*/meta/category" },
+          { "name": "tags", "source": "/document/pages/*/meta/tags" },
+          { "name": "summary", "source": "/document/pages/*/meta/summary" }
+        ]
+      }
+    ],
+    "parameters": {
+      "projectionMode": "skipIndexingParentDocuments"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+{
+  "name": "kb-datasource",
+  "description": "Blob Storage knowledge-docs container (managed identity connection)",
+  "type": "azureblob",
+  "credentials": {
+    "connectionString": "ResourceId=${STORAGE_RESOURCE_ID};"
+  },
+  "container": {
+    "name": "knowledge-docs"
+  },
+  "dataDeletionDetectionPolicy": {
+    "@odata.type": "#Microsoft.Azure.Search.NativeBlobSoftDeleteDeletionDetectionPolicy"
+  }
+}

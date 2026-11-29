@@ -1,0 +1,75 @@
+name: deploy-apim
+
+# APIM インスタンス自体はポータルで作成済みの前提。API・オペレーション・ポリシーをコードとして反映する
+on:
+  push:
+    branches: [main]
+    paths:
+      - "infra/apim/**"
+      - ".github/workflows/deploy-apim.yml"
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+env:
+  RG: ${{ vars.AZURE_RESOURCE_GROUP }}
+  APIM: ${{ vars.APIM_NAME }}
+  API_ID: knowledge-query
+  ARM_API_VERSION: 2022-08-01
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: azure/login@v2
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      - name: Resolve Function App host name
+        run: |
+          set -euo pipefail
+          host=$(az rest --method get \
+            --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/$RG/providers/Microsoft.Web/sites/${{ vars.QUERY_FUNCTION_APP }}?api-version=2024-04-01" \
+            --query "properties.defaultHostName || properties.hostNames[0]" -o tsv)
+          if [ -z "$host" ]; then echo "::error::Function App のホスト名を取得できませんでした"; exit 1; fi
+          echo "FUNC_HOST=$host" >> "$GITHUB_ENV"
+          echo "Backend: https://$host/api"
+          
+      - name: Create or update API and operation
+        run: |
+          set -euo pipefail
+          az apim api create -g "$RG" --service-name "$APIM" \
+            --api-id "$API_ID" --path "query" --display-name "Knowledge Query API" \
+            --service-url "https://$FUNC_HOST/api" --protocols https \
+            --subscription-required true --output none
+          az apim api operation create -g "$RG" --service-name "$APIM" \
+            --api-id "$API_ID" --operation-id ask --display-name "Ask" \
+            --method POST --url-template "/ask" --output none \
+          || echo "operation already exists"
+          echo "API ready"
+
+      - name: Apply policy
+        env:
+          AZURE_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+          API_APP_ID: ${{ vars.API_APP_ID }}
+          FUNC_AUTH_APP_ID: ${{ vars.FUNC_AUTH_APP_ID }}
+        run: |
+          set -euo pipefail
+          envsubst '${AZURE_TENANT_ID} ${API_APP_ID} ${FUNC_AUTH_APP_ID}' \
+            < infra/apim/query-api-policy.xml > policy.xml
+          jq -n --rawfile v policy.xml '{properties:{format:"rawxml", value:$v}}' > policy-body.json
+          az rest --method put \
+            --url "https://management.azure.com/subscriptions/${{ vars.AZURE_SUBSCRIPTION_ID }}/resourceGroups/$RG/providers/Microsoft.ApiManagement/service/$APIM/apis/$API_ID/policies/policy?api-version=$ARM_API_VERSION" \
+            --body @policy-body.json --output none
+          echo "Policy applied"
+
+      - name: Show gateway URL
+        run: |
+          gw=$(az apim show -g "$RG" -n "$APIM" --query gatewayUrl -o tsv)
+          echo "Endpoint: $gw/query/ask"
